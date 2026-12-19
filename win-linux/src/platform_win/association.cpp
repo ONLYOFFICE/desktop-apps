@@ -38,6 +38,9 @@
 #include "defines.h"
 
 #include "cascapplicationmanagerwrapper.h"
+#include <QDesktopServices>
+#include <QSettings>
+#include <QUrl>
 #include <unordered_map>
 #include <unordered_set>
 #include <shlwapi.h>
@@ -51,7 +54,9 @@
 
 #define DLG_RESULT_NONE -2
 #define DAY_TO_SEC 24*3600
-#define REG_FILE_ASSOC "SOFTWARE\\" REG_GROUP_KEY "\\" REG_APP_NAME "\\Capabilities\\FileAssociations"
+#define REG_CAPABILITIES "SOFTWARE\\" REG_GROUP_KEY "\\" REG_APP_NAME "\\Capabilities"
+#define REG_FILE_ASSOC REG_CAPABILITIES "\\FileAssociations"
+#define REG_ASSOC_SETTINGS_SHOWN_FOR "assocSettingsShownFor"
 
 
 #ifdef __OS_WIN_XP
@@ -216,15 +221,19 @@ void Association::AssociationPrivate::tryProposeAssociation(QWidget *parent, con
     GET_REGISTRY_USER(reg_user);
     reg_user.setValue("lastAssocCheck", static_cast<long long>(m_lastCheck));
 
+    const QStringList acceptedExts = Utils::getWinVersion() >= Utils::WinVer::Win10
+            ? reg_user.value(REG_ASSOC_SETTINGS_SHOWN_FOR).toStringList() : QStringList();
     std::vector<std::wstring> unassocFileExts;
+    auto checkExtension = [&](const std::wstring &ext) {
+        if (!acceptedExts.contains(QString::fromStdWString(ext)) && !isFormatAssociated(ext.c_str()))
+            unassocFileExts.push_back(ext);
+    };
     if (fileExt.empty()) {
-        for (auto it = m_extMap.begin(); it != m_extMap.end(); ++it) {
-            if (!isFormatAssociated(it->first.c_str()))
-                unassocFileExts.push_back(it->first);
-        }
-    } else
-    if (!isFormatAssociated(fileExt.c_str()))
-        unassocFileExts.push_back(fileExt);
+        for (const auto &entry : m_extMap)
+            checkExtension(entry.first);
+    } else {
+        checkExtension(fileExt);
+    }
 
     if (!unassocFileExts.empty()) {
         showAssociationMessage(parent, unassocFileExts);
@@ -259,31 +268,31 @@ void Association::AssociationPrivate::showAssociationMessage(QWidget *parent, co
         }
     }
 
-    if (result == CMessage::Result::Yes) {
+    if (result == CMessage::Result::Yes)
         associate(unassocFileExts);
-//         return;
-//         if (Utils::getWinVersion() >= Utils::WinVer::Win10) {
-//             ShellExecute(NULL, L"open", L"ms-settings:defaultapps", NULL, NULL, SW_SHOWNORMAL);
-//         } else
-//         if (Utils::getWinVersion() >= Utils::WinVer::Win8) {
-// #ifndef __OS_WIN_XP
-//             HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-//             if (SUCCEEDED(hr)) {
-//                 IApplicationAssociationRegistrationUI *ar;
-//                 HRESULT hr = CoCreateInstance(CLSID_ApplicationAssociationRegistrationUI, 0, CLSCTX_INPROC_SERVER,
-//                                               IID_IApplicationAssociationRegistrationUI, (void**)&ar);
-//                 if (SUCCEEDED(hr)) {
-//                     ar->LaunchAdvancedAssociationUI(TEXT(APP_REG_NAME));
-//                     ar->Release();
-//                 }
-//                 CoUninitialize();
-//             }
-// #endif
-//         } else {
-//             associate(unassocFileExts);
-//         }
-    }
 }
+
+#ifndef __OS_WIN_XP
+static bool openDefaultAppsSettings()
+{
+    const QUrl settings("ms-settings:defaultapps");
+    if (Utils::getWinVersion() >= Utils::WinVer::Win11) {
+        // The registered application name can differ from the display name.
+        QSettings apps("HKEY_LOCAL_MACHINE\\SOFTWARE\\RegisteredApplications", QSettings::NativeFormat);
+        const QStringList names = apps.childKeys();
+        for (const QString &name : names) {
+            if (apps.value(name).toString().compare(REG_CAPABILITIES, Qt::CaseInsensitive) == 0) {
+                QUrl page(settings);
+                page.setQuery("registeredAppMachine=" + QUrl::toPercentEncoding(name));
+                if (QDesktopServices::openUrl(page))
+                    return true;
+                break;
+            }
+        }
+    }
+    return QDesktopServices::openUrl(settings);
+}
+#endif
 
 void Association::AssociationPrivate::associate(const std::vector<std::wstring> &unassocFileExts)
 {
@@ -313,6 +322,20 @@ void Association::AssociationPrivate::associate(const std::vector<std::wstring> 
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
 #else
+    if (Utils::getWinVersion() >= Utils::WinVer::Win10) {
+        // Windows lets the user choose individual defaults in Settings. Remember
+        // the offer, not the outcome: leaving some defaults unchanged is valid.
+        if (openDefaultAppsSettings()) {
+            GET_REGISTRY_USER(reg_user)
+            QStringList acceptedExts = reg_user.value(REG_ASSOC_SETTINGS_SHOWN_FOR).toStringList();
+            for (const auto &ext : unassocFileExts)
+                acceptedExts.append(QString::fromStdWString(ext));
+            acceptedExts.removeDuplicates();
+            reg_user.setValue(REG_ASSOC_SETTINGS_SHOWN_FOR, acceptedExts);
+        }
+        return;
+    }
+
     if (Utils::getWinVersion() > Utils::WinVer::Win7) {
         std::wstring args(L"--assoc \"");
         for (const auto &ext : unassocFileExts) {
